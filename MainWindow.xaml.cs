@@ -195,7 +195,7 @@ public partial class MainWindow : Window
     }
 
     // The game's numerals are bright on dark, patterned tiles. Tesseract expects
-    // dark glyphs on a light background, so every variant below normalizes polarity.
+    // dark glyphs on a light background, so normalize polarity for each variant.
     private OcrRead? RecognizeWithThresholdVoting(Bitmap source)
     {
         var reads = new List<OcrRead>();
@@ -208,7 +208,6 @@ public partial class MainWindow : Window
             using var page = ocr!.Process(pix, PageSegMode.SingleWord);
             var raw = page.GetText() ?? string.Empty;
             var digits = Regex.Replace(raw, "[^0-9]", string.Empty);
-            // Some font/background combinations split a two-digit result with whitespace.
             if (digits.Length is >= 1 and <= 2 && int.TryParse(digits, out var number) && number is >= 0 and <= 36)
                 reads.Add(new OcrRead(number, page.GetMeanConfidence()));
         }
@@ -218,9 +217,6 @@ public partial class MainWindow : Window
             .OrderByDescending(x => x.Count)
             .ThenByDescending(x => x.Confidence)
             .FirstOrDefault();
-
-        // Accept a single clear read as well as a majority; do not make a vote mandatory,
-        // since a short-lived badge may only be captured in one usable frame.
         if (winner is null || (winner.Count == 1 && winner.Confidence < 0.48f)) return null;
         return new OcrRead(winner.Number, (float)winner.Confidence);
     }
@@ -238,7 +234,6 @@ public partial class MainWindow : Window
             graphics.DrawImage(source, new Rectangle(0, 0, width, height));
         }
 
-        // Add a clean white border to prevent clipped glyphs and make single-word segmentation stable.
         var result = new Bitmap(width + padding * 2, height + padding * 2, PixelFormat.Format24bppRgb);
         using (var graphics = Graphics.FromImage(result))
         {
@@ -248,9 +243,10 @@ public partial class MainWindow : Window
             {
                 var pixel = scaled.GetPixel(x, y);
                 var gray = (int)(0.299 * pixel.R + 0.587 * pixel.G + 0.114 * pixel.B);
-                // White/cream glyphs become black ink. Threshold variants suppress tile texture.
-                var ink = threshold is int cutoff ? gray >= cutoff : gray;
-                var value = ink ? 0 : 255;
+                // Null keeps grayscale while reversing polarity; cutoff modes produce binary ink.
+                var value = threshold is int cutoff
+                    ? (gray >= cutoff ? 0 : 255)
+                    : 255 - gray;
                 result.SetPixel(x + padding, y + padding, Color.FromArgb(value, value, value));
             }
         }
@@ -283,8 +279,6 @@ public partial class MainWindow : Window
         if (captureTimer.IsEnabled)
             StatusText.Text = $"识别候选：{valueText}（置信度 {confidence:P0}，相同帧 {candidateFrames}）";
 
-        // Keep the existing short-result behavior while requiring repeated agreement
-        // for uncertain reads to reduce incorrect entries.
         if ((confidence >= 0.70f || candidateFrames >= 2) && armed && captureTimer.IsEnabled)
         {
             AddSpin(number.Value, "ocr");
