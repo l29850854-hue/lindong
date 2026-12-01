@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using Microsoft.Data.Sqlite;
 using System.Drawing;
 using System.Drawing.Imaging;
@@ -23,21 +22,13 @@ public partial class MainWindow : Window
     private readonly string configFile;
     private readonly SqliteConnection db;
     private readonly DispatcherTimer captureTimer;
-    private readonly ConcurrentQueue<Bitmap> pendingFrames = new();
     private TesseractEngine? ocr;
     private ScreenRegion? region;
     private string? candidateText;
     private int candidateFrames;
     private DateTime noNumberSince = DateTime.UtcNow;
-    private DateTime lastPreviewAt = DateTime.MinValue;
     private bool armed = true;
-    private bool shuttingDown;
-    private int queuedFrameCount;
-    private Task? recognitionWorker;
-    private readonly object workerLock = new();
-
-    private const int CaptureIntervalMs = 50;
-    private const int MaximumQueuedFrames = 4;
+    private bool captureBusy;
 
     private sealed class ScreenRegion
     {
@@ -47,7 +38,7 @@ public partial class MainWindow : Window
         public int Height { get; set; }
     }
 
-    private sealed record OcrRead(int Number, float Confidence, int Votes);
+    private sealed record OcrRead(int Number, float Confidence);
 
     public MainWindow()
     {
@@ -60,7 +51,7 @@ public partial class MainWindow : Window
         db.Open();
         Execute("CREATE TABLE IF NOT EXISTS spins (id INTEGER PRIMARY KEY AUTOINCREMENT, number INTEGER NOT NULL, created_at TEXT NOT NULL)");
 
-        captureTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(CaptureIntervalMs) };
+        captureTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
         captureTimer.Tick += CaptureTimer_Tick;
         LoadRegion();
         RefreshStats();
@@ -102,6 +93,7 @@ public partial class MainWindow : Window
             ocr = new TesseractEngine(tessdata, "eng", EngineMode.Default);
             ocr.SetVariable("tessedit_char_whitelist", "0123456789");
             ocr.SetVariable("classify_bln_numeric_mode", "1");
+            ocr.SetVariable("tessedit_ocr_engine_mode", "1");
             ocr.DefaultPageSegMode = PageSegMode.SingleWord;
             StartButton.IsEnabled = region is not null;
             StatusText.Text = region is null ? "OCR 已就绪，请先选择号码区域。" : "OCR 已就绪，可开始自动记录。";
@@ -147,7 +139,7 @@ public partial class MainWindow : Window
             SaveRegion();
             RegionText.Text = $"识别区域：X={rect.X}, Y={rect.Y}, {rect.Width}×{rect.Height}";
             StartButton.IsEnabled = ocr is not null;
-            StatusText.Text = "区域已保存。请框住完整号码，四周留少量空白，不要带入边框。";
+            StatusText.Text = "区域已保存。请框住完整号码，左右各留约 10% 空白。";
             CaptureOnce();
         }
     }
@@ -162,7 +154,7 @@ public partial class MainWindow : Window
         captureTimer.Start();
         StartButton.IsEnabled = false;
         StopButton.IsEnabled = true;
-        StatusText.Text = "自动识别中（目标每秒采样约 20 次）；号码需多阈值及连续帧确认。";
+        StatusText.Text = "自动识别中；每 50 毫秒采样，并重点保护窄 1 与双位数字。";
     }
 
     private void StopButton_Click(object sender, RoutedEventArgs e)
@@ -177,98 +169,65 @@ public partial class MainWindow : Window
 
     private void CaptureOnce()
     {
-        if (shuttingDown || region is null || ocr is null) return;
-        Bitmap? bitmap = null;
+        if (captureBusy || region is null || ocr is null) return;
+        captureBusy = true;
         try
         {
             var bounds = Forms.Screen.PrimaryScreen?.Bounds ?? Rectangle.Empty;
             var r = new Rectangle(region.X, region.Y, region.Width, region.Height);
             r.Intersect(bounds);
             if (r.Width < 2 || r.Height < 2) return;
-            bitmap = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
+
+            using var bitmap = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
             using (var graphics = Graphics.FromImage(bitmap))
                 graphics.CopyFromScreen(r.Location, System.Drawing.Point.Empty, r.Size, CopyPixelOperation.SourceCopy);
 
-            if (DateTime.UtcNow - lastPreviewAt >= TimeSpan.FromMilliseconds(250))
-            {
-                using var previewStream = new MemoryStream();
-                bitmap.Save(previewStream, System.Drawing.Imaging.ImageFormat.Png);
-                previewStream.Position = 0;
-                PreviewImage.Source = BitmapFrame.Create(previewStream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
-                lastPreviewAt = DateTime.UtcNow;
-            }
+            using var previewStream = new MemoryStream();
+            bitmap.Save(previewStream, System.Drawing.Imaging.ImageFormat.Png);
+            previewStream.Position = 0;
+            PreviewImage.Source = BitmapFrame.Create(previewStream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
 
-            EnqueueFrame(bitmap);
-            bitmap = null;
+            var read = RecognizeWithThresholdVoting(bitmap);
+            ProcessRecognition(read?.Number, read?.Confidence ?? 0f);
         }
-        catch (Exception ex) { StatusText.Text = "屏幕捕获错误：" + ex.Message; }
-        finally { bitmap?.Dispose(); }
+        catch (Exception ex)
+        {
+            StatusText.Text = "屏幕识别错误：" + ex.Message;
+        }
+        finally { captureBusy = false; }
     }
 
-    private void EnqueueFrame(Bitmap frame)
-    {
-        while (Volatile.Read(ref queuedFrameCount) >= MaximumQueuedFrames && pendingFrames.TryDequeue(out var stale))
-        {
-            Interlocked.Decrement(ref queuedFrameCount);
-            stale.Dispose();
-        }
-        pendingFrames.Enqueue(frame);
-        Interlocked.Increment(ref queuedFrameCount);
-        lock (workerLock)
-        {
-            if (recognitionWorker is null || recognitionWorker.IsCompleted)
-                recognitionWorker = Task.Run(ProcessFrameQueueAsync);
-        }
-    }
-
-    private async Task ProcessFrameQueueAsync()
-    {
-        while (true)
-        {
-            if (!pendingFrames.TryDequeue(out var frame))
-            {
-                lock (workerLock)
-                {
-                    if (pendingFrames.IsEmpty) { recognitionWorker = null; return; }
-                }
-                continue;
-            }
-            Interlocked.Decrement(ref queuedFrameCount);
-            using (frame)
-            {
-                try
-                {
-                    var read = RecognizeWithThresholdVoting(frame);
-                    await Dispatcher.InvokeAsync(() => ProcessRecognition(read?.Number, read?.Confidence ?? 0f, read?.Votes ?? 0));
-                }
-                catch (Exception ex)
-                {
-                    await Dispatcher.InvokeAsync(() => StatusText.Text = "OCR 识别错误：" + ex.Message);
-                }
-            }
-        }
-    }
-
-    // Run each preprocessing variant through both word and line segmentation. This
-    // helps when Tesseract merges the two digits or mistakes a leading narrow 1.
     private OcrRead? RecognizeWithThresholdVoting(Bitmap source)
     {
         var reads = new List<OcrRead>();
-        var modes = new[] { PageSegMode.SingleWord, PageSegMode.SingleLine };
-        foreach (var threshold in new int?[] { null, 90, 110, 130, 150, 175, 200, 220 })
-        foreach (var mode in modes)
+        foreach (var threshold in new int?[] { null, 75, 95, 115, 135, 155, 175, 195, 215 })
         {
             using var prepared = PrepareOcrImage(source, threshold);
             using var stream = new MemoryStream();
             prepared.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
             using var pix = Pix.LoadFromMemory(stream.ToArray());
-            using var page = ocr!.Process(pix, mode);
-            var text = (page.GetText() ?? string.Empty).Trim();
-            text = text.Replace('I', '1').Replace('i', '1').Replace('l', '1').Replace('|', '1')
-                .Replace('O', '0').Replace('o', '0');
-            var digits = Regex.Replace(text, "[^0-9]", string.Empty);
-            if (digits.Length is >= 1 and <= 2 && int.TryParse(digits, out var number) && number is >= 0 and <= 36)
-                reads.Add(new OcrRead(number, page.GetMeanConfidence(), 1));
+
+            // Try both segmentation modes because a narrow 1 can be lost in the word mode.
+            foreach (var mode in new[] { PageSegMode.SingleWord, PageSegMode.SingleLine })
+            {
+                using var page = ocr!.Process(pix, mode);
+                var raw = (page.GetText() ?? string.Empty).Trim();
+                raw = raw.Replace('I', '1').Replace('i', '1').Replace('l', '1').Replace('|', '1')
+                    .Replace('O', '0').Replace('o', '0');
+                var digits = Regex.Replace(raw, "[^0-9]", string.Empty);
+
+                if (digits.Length is >= 1 and <= 2 && int.TryParse(digits, out var number) && number is >= 0 and <= 36)
+                    reads.Add(new OcrRead(number, page.GetMeanConfidence()));
+
+                // Preserve narrow-leading candidates if OCR returns only the trailing digit.
+                // The result must still be confirmed across several frames before insertion.
+                if (digits.Length == 1 && int.TryParse(digits, out var trailing))
+                {
+                    foreach (var candidate in new[] { 10 + trailing, 20 + trailing, 30 + trailing })
+                        if (candidate is >= 11 and <= 36)
+                            reads.Add(new OcrRead(candidate, page.GetMeanConfidence() * 0.72f));
+                }
+            }
         }
 
         var winner = reads.GroupBy(x => x.Number)
@@ -276,27 +235,31 @@ public partial class MainWindow : Window
             .OrderByDescending(x => x.Count)
             .ThenByDescending(x => x.Confidence)
             .FirstOrDefault();
-        // More votes are required because repeated agreement on a bad crop can still be wrong.
-        if (winner is null || (winner.Count < 3 && winner.Confidence < 0.96f)) return null;
-        return new OcrRead(winner.Number, (float)winner.Confidence, winner.Count);
+
+        // Do not accept a weak one-digit read. Two matching frames are still required.
+        if (winner is null || (winner.Count == 1 && winner.Confidence < 0.55f)) return null;
+        return new OcrRead(winner.Number, (float)winner.Confidence);
     }
 
     private static Bitmap PrepareOcrImage(Bitmap source, int? threshold)
     {
-        const int scale = 7;
-        const int padding = 18;
+        const int scale = 8;
+        const int padding = 24;
         var width = source.Width * scale;
         var height = source.Height * scale;
+
         using var enlarged = new Bitmap(width, height, PixelFormat.Format24bppRgb);
         using (var graphics = Graphics.FromImage(enlarged))
         {
             graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
             graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
+            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
             graphics.DrawImage(source, new Rectangle(0, 0, width, height));
         }
 
         var result = new Bitmap(width + padding * 2, height + padding * 2, PixelFormat.Format24bppRgb);
         using (var graphics = Graphics.FromImage(result)) graphics.Clear(Color.White);
+
         for (var y = 0; y < height; y++)
         for (var x = 0; x < width; x++)
         {
@@ -308,7 +271,7 @@ public partial class MainWindow : Window
         return result;
     }
 
-    private void ProcessRecognition(int? number, float confidence, int votes)
+    private void ProcessRecognition(int? number, float confidence)
     {
         if (number is null)
         {
@@ -332,9 +295,11 @@ public partial class MainWindow : Window
         else { candidateText = valueText; candidateFrames = 1; }
 
         if (captureTimer.IsEnabled)
-            StatusText.Text = $"识别候选：{valueText}（置信度 {confidence:P0}，处理方案一致 {votes}/16，连续采样 {candidateFrames}）";
+            StatusText.Text = $"识别候选：{valueText}（置信度 {confidence:P0}，相同帧 {candidateFrames}）";
 
-        if ((candidateFrames >= 2 || (votes >= 8 && confidence >= 0.96f)) && armed && captureTimer.IsEnabled)
+        // Require 3 consecutive frames for ambiguous double-digit/narrow-leading results.
+        var requiredFrames = number.Value is >= 10 and <= 36 ? 3 : 2;
+        if (candidateFrames >= requiredFrames && confidence >= 0.60f && armed && captureTimer.IsEnabled)
         {
             AddSpin(number.Value, "ocr");
             armed = false;
@@ -418,24 +383,9 @@ public partial class MainWindow : Window
             "热门出现：" + string.Join(", ", hot.Select(x => $"{x.Key}:{x.Value}"));
     }
 
-    protected override async void OnClosed(EventArgs e)
+    protected override void OnClosed(EventArgs e)
     {
-        shuttingDown = true;
         captureTimer.Stop();
-        while (pendingFrames.TryDequeue(out var frame))
-        {
-            Interlocked.Decrement(ref queuedFrameCount);
-            frame.Dispose();
-        }
-
-        Task? worker;
-        lock (workerLock) worker = recognitionWorker;
-        if (worker is not null)
-        {
-            try { await worker; }
-            catch { }
-        }
-
         ocr?.Dispose();
         db.Dispose();
         base.OnClosed(e);
