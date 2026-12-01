@@ -92,7 +92,7 @@ public partial class MainWindow : Window
             }
             ocr = new TesseractEngine(tessdata, "eng", EngineMode.Default);
             ocr.SetVariable("tessedit_char_whitelist", "0123456789");
-            ocr.DefaultPageSegMode = PageSegMode.SingleLine;
+            ocr.DefaultPageSegMode = PageSegMode.SingleWord;
             StartButton.IsEnabled = region is not null;
             StatusText.Text = region is null ? "OCR 已就绪，请先选择号码区域。" : "OCR 已就绪，可开始自动记录。";
         }
@@ -137,7 +137,7 @@ public partial class MainWindow : Window
             SaveRegion();
             RegionText.Text = $"识别区域：X={rect.X}, Y={rect.Y}, {rect.Width}×{rect.Height}";
             StartButton.IsEnabled = ocr is not null;
-            StatusText.Text = "区域已保存。请只框住菱形内的号码文字，不要包含整个画面。";
+            StatusText.Text = "区域已保存。请框住完整号码，并在四周留少量空白。";
             CaptureOnce();
         }
     }
@@ -152,7 +152,7 @@ public partial class MainWindow : Window
         captureTimer.Start();
         StartButton.IsEnabled = false;
         StopButton.IsEnabled = true;
-        StatusText.Text = "自动识别中；不同图像阈值投票确认，仍可能需要手动纠正。";
+        StatusText.Text = "自动识别中；正在尝试灰度及多种反色阈值。";
     }
 
     private void StopButton_Click(object sender, RoutedEventArgs e)
@@ -194,20 +194,22 @@ public partial class MainWindow : Window
         finally { captureBusy = false; }
     }
 
-    // Run OCR on the same captured frame with grayscale and two binarization thresholds.
-    // A majority vote helps avoid treating highlights and background edges as digits.
+    // The game's numerals are bright on dark, patterned tiles. Tesseract expects
+    // dark glyphs on a light background, so every variant below normalizes polarity.
     private OcrRead? RecognizeWithThresholdVoting(Bitmap source)
     {
         var reads = new List<OcrRead>();
-        foreach (var threshold in new int?[] { null, 125, 175 })
+        foreach (var threshold in new int?[] { null, 105, 135, 165, 195 })
         {
             using var prepared = PrepareOcrImage(source, threshold);
             using var stream = new MemoryStream();
             prepared.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
             using var pix = Pix.LoadFromMemory(stream.ToArray());
-            using var page = ocr!.Process(pix, PageSegMode.SingleLine);
-            var text = (page.GetText() ?? string.Empty).Trim();
-            if (Regex.IsMatch(text, @"^\d{1,2}$") && int.TryParse(text, out var number) && number is >= 0 and <= 36)
+            using var page = ocr!.Process(pix, PageSegMode.SingleWord);
+            var raw = page.GetText() ?? string.Empty;
+            var digits = Regex.Replace(raw, "[^0-9]", string.Empty);
+            // Some font/background combinations split a two-digit result with whitespace.
+            if (digits.Length is >= 1 and <= 2 && int.TryParse(digits, out var number) && number is >= 0 and <= 36)
                 reads.Add(new OcrRead(number, page.GetMeanConfidence()));
         }
 
@@ -216,29 +218,43 @@ public partial class MainWindow : Window
             .OrderByDescending(x => x.Count)
             .ThenByDescending(x => x.Confidence)
             .FirstOrDefault();
-        if (winner is null || (winner.Count < 2 && winner.Confidence < 0.80f)) return null;
+
+        // Accept a single clear read as well as a majority; do not make a vote mandatory,
+        // since a short-lived badge may only be captured in one usable frame.
+        if (winner is null || (winner.Count == 1 && winner.Confidence < 0.48f)) return null;
         return new OcrRead(winner.Number, (float)winner.Confidence);
     }
 
     private static Bitmap PrepareOcrImage(Bitmap source, int? threshold)
     {
-        const int scale = 6;
-        var enlarged = new Bitmap(source.Width * scale, source.Height * scale, PixelFormat.Format24bppRgb);
-        using (var graphics = Graphics.FromImage(enlarged))
+        const int scale = 5;
+        const int padding = 12;
+        var width = source.Width * scale;
+        var height = source.Height * scale;
+        using var scaled = new Bitmap(width, height, PixelFormat.Format24bppRgb);
+        using (var graphics = Graphics.FromImage(scaled))
         {
             graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
-            graphics.DrawImage(source, new Rectangle(0, 0, enlarged.Width, enlarged.Height));
+            graphics.DrawImage(source, new Rectangle(0, 0, width, height));
         }
 
-        for (var y = 0; y < enlarged.Height; y++)
-        for (var x = 0; x < enlarged.Width; x++)
+        // Add a clean white border to prevent clipped glyphs and make single-word segmentation stable.
+        var result = new Bitmap(width + padding * 2, height + padding * 2, PixelFormat.Format24bppRgb);
+        using (var graphics = Graphics.FromImage(result))
         {
-            var pixel = enlarged.GetPixel(x, y);
-            var gray = (int)(0.299 * pixel.R + 0.587 * pixel.G + 0.114 * pixel.B);
-            var intensity = threshold is int cutoff ? (gray >= cutoff ? 255 : 0) : gray;
-            enlarged.SetPixel(x, y, Color.FromArgb(intensity, intensity, intensity));
+            graphics.Clear(Color.White);
+            for (var y = 0; y < height; y++)
+            for (var x = 0; x < width; x++)
+            {
+                var pixel = scaled.GetPixel(x, y);
+                var gray = (int)(0.299 * pixel.R + 0.587 * pixel.G + 0.114 * pixel.B);
+                // White/cream glyphs become black ink. Threshold variants suppress tile texture.
+                var ink = threshold is int cutoff ? gray >= cutoff : gray;
+                var value = ink ? 0 : 255;
+                result.SetPixel(x + padding, y + padding, Color.FromArgb(value, value, value));
+            }
         }
-        return enlarged;
+        return result;
     }
 
     private void ProcessRecognition(int? number, float confidence)
@@ -265,8 +281,10 @@ public partial class MainWindow : Window
         else { candidateText = valueText; candidateFrames = 1; }
 
         if (captureTimer.IsEnabled)
-            StatusText.Text = $"投票识别候选：{valueText}（置信度 {confidence:P0}，相同帧 {candidateFrames}）";
+            StatusText.Text = $"识别候选：{valueText}（置信度 {confidence:P0}，相同帧 {candidateFrames}）";
 
+        // Keep the existing short-result behavior while requiring repeated agreement
+        // for uncertain reads to reduce incorrect entries.
         if ((confidence >= 0.70f || candidateFrames >= 2) && armed && captureTimer.IsEnabled)
         {
             AddSpin(number.Value, "ocr");
