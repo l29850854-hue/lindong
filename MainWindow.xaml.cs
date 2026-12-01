@@ -38,7 +38,7 @@ public partial class MainWindow : Window
         public int Height { get; set; }
     }
 
-    private sealed record OcrRead(int Number, float Confidence);
+    private sealed record OcrRead(int Number, float Confidence, int Votes);
 
     public MainWindow()
     {
@@ -51,7 +51,7 @@ public partial class MainWindow : Window
         db.Open();
         Execute("CREATE TABLE IF NOT EXISTS spins (id INTEGER PRIMARY KEY AUTOINCREMENT, number INTEGER NOT NULL, created_at TEXT NOT NULL)");
 
-        captureTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(50) };
+        captureTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         captureTimer.Tick += CaptureTimer_Tick;
         LoadRegion();
         RefreshStats();
@@ -93,8 +93,7 @@ public partial class MainWindow : Window
             ocr = new TesseractEngine(tessdata, "eng", EngineMode.Default);
             ocr.SetVariable("tessedit_char_whitelist", "0123456789");
             ocr.SetVariable("classify_bln_numeric_mode", "1");
-            ocr.SetVariable("tessedit_ocr_engine_mode", "1");
-            ocr.DefaultPageSegMode = PageSegMode.SingleWord;
+            ocr.DefaultPageSegMode = PageSegMode.SingleLine;
             StartButton.IsEnabled = region is not null;
             StatusText.Text = region is null ? "OCR 已就绪，请先选择号码区域。" : "OCR 已就绪，可开始自动记录。";
         }
@@ -139,7 +138,7 @@ public partial class MainWindow : Window
             SaveRegion();
             RegionText.Text = $"识别区域：X={rect.X}, Y={rect.Y}, {rect.Width}×{rect.Height}";
             StartButton.IsEnabled = ocr is not null;
-            StatusText.Text = "区域已保存。请框住完整号码，左右各留约 10% 空白。";
+            StatusText.Text = "区域已保存。确保完整号码都在框内，并在左右各留少量空白。";
             CaptureOnce();
         }
     }
@@ -154,7 +153,7 @@ public partial class MainWindow : Window
         captureTimer.Start();
         StartButton.IsEnabled = false;
         StopButton.IsEnabled = true;
-        StatusText.Text = "自动识别中；每 50 毫秒采样，并重点保护窄 1 与双位数字。";
+        StatusText.Text = "自动识别中；多种图像增强和跨帧投票确认结果。";
     }
 
     private void StopButton_Click(object sender, RoutedEventArgs e)
@@ -177,7 +176,6 @@ public partial class MainWindow : Window
             var r = new Rectangle(region.X, region.Y, region.Width, region.Height);
             r.Intersect(bounds);
             if (r.Width < 2 || r.Height < 2) return;
-
             using var bitmap = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
             using (var graphics = Graphics.FromImage(bitmap))
                 graphics.CopyFromScreen(r.Location, System.Drawing.Point.Empty, r.Size, CopyPixelOperation.SourceCopy);
@@ -188,7 +186,7 @@ public partial class MainWindow : Window
             PreviewImage.Source = BitmapFrame.Create(previewStream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
 
             var read = RecognizeWithThresholdVoting(bitmap);
-            ProcessRecognition(read?.Number, read?.Confidence ?? 0f);
+            ProcessRecognition(read?.Number, read?.Confidence ?? 0f, read?.Votes ?? 0);
         }
         catch (Exception ex)
         {
@@ -197,81 +195,128 @@ public partial class MainWindow : Window
         finally { captureBusy = false; }
     }
 
+    // Ensemble image-specific variants; never invent missing leading digits. Every
+    // accepted value must have independent preprocessing agreement and temporal stability.
     private OcrRead? RecognizeWithThresholdVoting(Bitmap source)
     {
-        var reads = new List<OcrRead>();
-        foreach (var threshold in new int?[] { null, 75, 95, 115, 135, 155, 175, 195, 215 })
+        var reads = new List<(int Number, float Confidence, int Variant)>();
+        var variants = new int?[] { null, 105, 135, 165, 195, -1, -2 };
+        for (var variantIndex = 0; variantIndex < variants.Length; variantIndex++)
         {
-            using var prepared = PrepareOcrImage(source, threshold);
+            using var prepared = PrepareOcrImage(source, variants[variantIndex]);
             using var stream = new MemoryStream();
             prepared.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
             using var pix = Pix.LoadFromMemory(stream.ToArray());
-
-            // Try both segmentation modes because a narrow 1 can be lost in the word mode.
-            foreach (var mode in new[] { PageSegMode.SingleWord, PageSegMode.SingleLine })
+            foreach (var mode in new[] { PageSegMode.SingleLine, PageSegMode.SingleWord })
             {
                 using var page = ocr!.Process(pix, mode);
-                var raw = (page.GetText() ?? string.Empty).Trim();
-                raw = raw.Replace('I', '1').Replace('i', '1').Replace('l', '1').Replace('|', '1')
-                    .Replace('O', '0').Replace('o', '0');
-                var digits = Regex.Replace(raw, "[^0-9]", string.Empty);
-
-                if (digits.Length is >= 1 and <= 2 && int.TryParse(digits, out var number) && number is >= 0 and <= 36)
-                    reads.Add(new OcrRead(number, page.GetMeanConfidence()));
-
-                // Preserve narrow-leading candidates if OCR returns only the trailing digit.
-                // The result must still be confirmed across several frames before insertion.
-                if (digits.Length == 1 && int.TryParse(digits, out var trailing))
-                {
-                    foreach (var candidate in new[] { 10 + trailing, 20 + trailing, 30 + trailing })
-                        if (candidate is >= 11 and <= 36)
-                            reads.Add(new OcrRead(candidate, page.GetMeanConfidence() * 0.72f));
-                }
+                var text = NormalizeOcrText(page.GetText());
+                if (text.Length is >= 1 and <= 2 && int.TryParse(text, out var number) && number is >= 0 and <= 36)
+                    reads.Add((number, page.GetMeanConfidence(), variantIndex));
             }
         }
 
-        var winner = reads.GroupBy(x => x.Number)
-            .Select(g => new { Number = g.Key, Count = g.Count(), Confidence = g.Average(x => x.Confidence) })
-            .OrderByDescending(x => x.Count)
+        // A preprocessing variant contributes at most one vote, even if both PSM modes agree.
+        var variantVotes = reads.GroupBy(x => x.Number)
+            .Select(g => new
+            {
+                Number = g.Key,
+                Votes = g.Select(x => x.Variant).Distinct().Count(),
+                Confidence = g.GroupBy(x => x.Variant).Average(v => v.Max(x => x.Confidence))
+            })
+            .OrderByDescending(x => x.Votes)
             .ThenByDescending(x => x.Confidence)
-            .FirstOrDefault();
+            .ToArray();
 
-        // Do not accept a weak one-digit read. Two matching frames are still required.
-        if (winner is null || (winner.Count == 1 && winner.Confidence < 0.55f)) return null;
-        return new OcrRead(winner.Number, (float)winner.Confidence);
+        if (variantVotes.Length == 0) return null;
+        var best = variantVotes[0];
+        var secondVotes = variantVotes.Length > 1 ? variantVotes[1].Votes : 0;
+        // Reject ties and weak single-frame guesses rather than converting a read of 7 to 17.
+        if (best.Votes < 3 || best.Votes - secondVotes < 2 || best.Confidence < 0.55f) return null;
+        return new OcrRead(best.Number, (float)best.Confidence, best.Votes);
     }
 
+    private static string NormalizeOcrText(string? raw)
+    {
+        var text = (raw ?? string.Empty).Trim()
+            .Replace('I', '1').Replace('i', '1').Replace('l', '1').Replace('|', '1')
+            .Replace('O', '0').Replace('o', '0');
+        return Regex.Replace(text, "[^0-9]", string.Empty);
+    }
+
+    // threshold -1 selects cream/gold foreground by color; -2 uses Otsu thresholding.
     private static Bitmap PrepareOcrImage(Bitmap source, int? threshold)
     {
-        const int scale = 8;
-        const int padding = 24;
-        var width = source.Width * scale;
-        var height = source.Height * scale;
-
+        const int scale = 5;
+        const int padding = 18;
+        var width = Math.Max(1, source.Width * scale);
+        var height = Math.Max(1, source.Height * scale);
         using var enlarged = new Bitmap(width, height, PixelFormat.Format24bppRgb);
         using (var graphics = Graphics.FromImage(enlarged))
         {
             graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
             graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
-            graphics.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.HighQuality;
             graphics.DrawImage(source, new Rectangle(0, 0, width, height));
         }
 
+        var histogram = new int[256];
+        for (var y = 0; y < height; y++)
+        for (var x = 0; x < width; x++)
+        {
+            var p = enlarged.GetPixel(x, y);
+            var gray = (int)(0.299 * p.R + 0.587 * p.G + 0.114 * p.B);
+            histogram[gray]++;
+        }
+        var otsu = GetOtsuThreshold(histogram, width * height);
         var result = new Bitmap(width + padding * 2, height + padding * 2, PixelFormat.Format24bppRgb);
         using (var graphics = Graphics.FromImage(result)) graphics.Clear(Color.White);
 
         for (var y = 0; y < height; y++)
         for (var x = 0; x < width; x++)
         {
-            var pixel = enlarged.GetPixel(x, y);
-            var gray = (int)(0.299 * pixel.R + 0.587 * pixel.G + 0.114 * pixel.B);
-            var value = threshold is int cutoff ? (gray >= cutoff ? 0 : 255) : 255 - gray;
+            var p = enlarged.GetPixel(x, y);
+            var gray = (int)(0.299 * p.R + 0.587 * p.G + 0.114 * p.B);
+            int value;
+            if (threshold == -1)
+            {
+                // Cream digits on red/green/dark tiles: suppress colored background.
+                var foreground = p.R >= 165 && p.G >= 125 && p.B >= 55 && p.R - p.G < 115 && p.G - p.B > 12;
+                value = foreground ? 0 : 255;
+            }
+            else
+            {
+                var cutoff = threshold == -2 ? otsu : threshold ?? -1;
+                value = cutoff < 0 ? 255 - gray : gray >= cutoff ? 0 : 255;
+            }
             result.SetPixel(x + padding, y + padding, Color.FromArgb(value, value, value));
         }
         return result;
     }
 
-    private void ProcessRecognition(int? number, float confidence)
+    private static int GetOtsuThreshold(int[] histogram, int total)
+    {
+        long totalWeighted = 0;
+        for (var i = 0; i < histogram.Length; i++) totalWeighted += (long)i * histogram[i];
+        long backgroundWeighted = 0;
+        var backgroundCount = 0;
+        double bestVariance = -1;
+        var bestThreshold = 128;
+        for (var threshold = 0; threshold < histogram.Length; threshold++)
+        {
+            backgroundCount += histogram[threshold];
+            if (backgroundCount == 0) continue;
+            var foregroundCount = total - backgroundCount;
+            if (foregroundCount == 0) break;
+            backgroundWeighted += (long)threshold * histogram[threshold];
+            var meanBackground = backgroundWeighted / (double)backgroundCount;
+            var meanForeground = (totalWeighted - backgroundWeighted) / (double)foregroundCount;
+            var variance = (double)backgroundCount * foregroundCount * Math.Pow(meanBackground - meanForeground, 2);
+            if (variance > bestVariance) { bestVariance = variance; bestThreshold = threshold; }
+        }
+        return bestThreshold;
+    }
+
+    private void ProcessRecognition(int? number, float confidence, int votes)
     {
         if (number is null)
         {
@@ -295,11 +340,11 @@ public partial class MainWindow : Window
         else { candidateText = valueText; candidateFrames = 1; }
 
         if (captureTimer.IsEnabled)
-            StatusText.Text = $"识别候选：{valueText}（置信度 {confidence:P0}，相同帧 {candidateFrames}）";
+            StatusText.Text = $"候选 {valueText}（图像方案 {votes}/7，置信度 {confidence:P0}，连续帧 {candidateFrames}）";
 
-        // Require 3 consecutive frames for ambiguous double-digit/narrow-leading results.
-        var requiredFrames = number.Value is >= 10 and <= 36 ? 3 : 2;
-        if (candidateFrames >= requiredFrames && confidence >= 0.60f && armed && captureTimer.IsEnabled)
+        // No high-confidence shortcut: require repeated stable readings to prevent a
+        // transient partial crop (e.g. 17 read as 7) from being recorded immediately.
+        if (candidateFrames >= 2 && confidence >= 0.55f && armed && captureTimer.IsEnabled)
         {
             AddSpin(number.Value, "ocr");
             armed = false;
