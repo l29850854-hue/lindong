@@ -1,0 +1,34 @@
+<Window x:Class="RouletteTracker.MainWindow"
+ xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+ xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+ Title="Roulette Tracker" Height="680" Width="1120" WindowStartupLocation="CenterScreen">
+ <Grid Margin="12">
+  <Grid.ColumnDefinitions><ColumnDefinition Width="420"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
+  <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
+  <StackPanel Grid.Column="0" Grid.Row="0">
+   <TextBlock Text="欧式轮盘追踪器" FontSize="22" FontWeight="Bold"/>
+   <TextBlock Text="识别结果仅供记录；不保证或预测下一次结果。" Margin="0,4,0,8" Foreground="DimGray"/>
+   <WrapPanel>
+    <Button x:Name="SelectRegionButton" Content="框选识别区域" Width="120" Margin="0,0,8,8" Click="SelectRegionButton_Click"/>
+    <Button x:Name="CaptureButton" Content="识别一次" Width="100" Margin="0,0,8,8" Click="CaptureButton_Click"/>
+    <Button x:Name="AddButton" Content="手动添加" Width="100" Margin="0,0,8,8" Click="AddButton_Click"/>
+    <Button x:Name="ExportButton" Content="导出 CSV" Width="100" Margin="0,0,8,8" Click="ExportButton_Click"/>
+   </WrapPanel>
+  </StackPanel>
+  <Border Grid.Column="0" Grid.Row="1" BorderBrush="#DDD" BorderThickness="1" Padding="8">
+   <StackPanel>
+    <TextBlock Text="实时统计" FontSize="17" FontWeight="SemiBold" Margin="0,0,0,8"/>
+    <TextBlock x:Name="TotalsText" FontFamily="Consolas" FontSize="13"/>
+    <TextBlock Text="最近结果" FontSize="17" FontWeight="SemiBold" Margin="0,12,0,6"/>
+    <ListBox x:Name="RecentList" Height="300" FontFamily="Consolas" FontSize="13"/>
+   </StackPanel>
+  </Border>
+  <Border Grid.Column="1" Grid.Row="0" Grid.RowSpan="2" BorderBrush="#DDD" BorderThickness="1" Margin="12,0,0,0">
+   <Grid><Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/></Grid.RowDefinitions>
+    <TextBlock Text="识别预览（每次结果需确认）" FontWeight="SemiBold" Margin="8"/>
+    <Image x:Name="PreviewImage" Grid.Row="1" Margin="8" Stretch="Uniform"/>
+   </Grid>
+  </Border>
+  <StatusBar Grid.Column="0" Grid.ColumnSpan="2" Grid.Row="2"><TextBlock x:Name="StatusText" Text="就绪"/></StatusBar>
+ </Grid>
+</Window>
