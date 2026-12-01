@@ -101,6 +101,7 @@ public partial class MainWindow : Window
             }
             ocr = new TesseractEngine(tessdata, "eng", EngineMode.Default);
             ocr.SetVariable("tessedit_char_whitelist", "0123456789");
+            ocr.SetVariable("classify_bln_numeric_mode", "1");
             ocr.DefaultPageSegMode = PageSegMode.SingleWord;
             StartButton.IsEnabled = region is not null;
             StatusText.Text = region is null ? "OCR 已就绪，请先选择号码区域。" : "OCR 已就绪，可开始自动记录。";
@@ -174,8 +175,6 @@ public partial class MainWindow : Window
 
     private void CaptureTimer_Tick(object? sender, EventArgs e) => CaptureOnce();
 
-    // Capture stays on the UI dispatcher, but OCR runs on one worker. A small bounded
-    // queue favors fresh frames and keeps short-lived result badges from being missed.
     private void CaptureOnce()
     {
         if (shuttingDown || region is null || ocr is null) return;
@@ -186,13 +185,10 @@ public partial class MainWindow : Window
             var r = new Rectangle(region.X, region.Y, region.Width, region.Height);
             r.Intersect(bounds);
             if (r.Width < 2 || r.Height < 2) return;
-
             bitmap = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
             using (var graphics = Graphics.FromImage(bitmap))
                 graphics.CopyFromScreen(r.Location, System.Drawing.Point.Empty, r.Size, CopyPixelOperation.SourceCopy);
 
-            // Refresh the preview less often; encoding a preview on every 50 ms tick
-            // would waste time that is better spent sampling the screen.
             if (DateTime.UtcNow - lastPreviewAt >= TimeSpan.FromMilliseconds(250))
             {
                 using var previewStream = new MemoryStream();
@@ -203,24 +199,19 @@ public partial class MainWindow : Window
             }
 
             EnqueueFrame(bitmap);
-            bitmap = null; // ownership transferred to the OCR queue
+            bitmap = null;
         }
-        catch (Exception ex)
-        {
-            StatusText.Text = "屏幕捕获错误：" + ex.Message;
-        }
+        catch (Exception ex) { StatusText.Text = "屏幕捕获错误：" + ex.Message; }
         finally { bitmap?.Dispose(); }
     }
 
     private void EnqueueFrame(Bitmap frame)
     {
-        // Bound memory and latency if OCR is slower than the screen sampling rate.
         while (Volatile.Read(ref queuedFrameCount) >= MaximumQueuedFrames && pendingFrames.TryDequeue(out var stale))
         {
             Interlocked.Decrement(ref queuedFrameCount);
             stale.Dispose();
         }
-
         pendingFrames.Enqueue(frame);
         Interlocked.Increment(ref queuedFrameCount);
         lock (workerLock)
@@ -238,15 +229,10 @@ public partial class MainWindow : Window
             {
                 lock (workerLock)
                 {
-                    if (pendingFrames.IsEmpty)
-                    {
-                        recognitionWorker = null;
-                        return;
-                    }
+                    if (pendingFrames.IsEmpty) { recognitionWorker = null; return; }
                 }
                 continue;
             }
-
             Interlocked.Decrement(ref queuedFrameCount);
             using (frame)
             {
@@ -263,21 +249,23 @@ public partial class MainWindow : Window
         }
     }
 
-    // Try several polarity-normalized threshold images. This is especially helpful
-    // for narrow glyphs such as 1, which can otherwise be mistaken for 7.
+    // Run each preprocessing variant through both word and line segmentation. This
+    // helps when Tesseract merges the two digits or mistakes a leading narrow 1.
     private OcrRead? RecognizeWithThresholdVoting(Bitmap source)
     {
         var reads = new List<OcrRead>();
-        foreach (var threshold in new int?[] { null, 110, 140, 170, 200 })
+        var modes = new[] { PageSegMode.SingleWord, PageSegMode.SingleLine };
+        foreach (var threshold in new int?[] { null, 90, 110, 130, 150, 175, 200, 220 })
+        foreach (var mode in modes)
         {
             using var prepared = PrepareOcrImage(source, threshold);
             using var stream = new MemoryStream();
             prepared.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
             using var pix = Pix.LoadFromMemory(stream.ToArray());
-            using var page = ocr!.Process(pix, PageSegMode.SingleWord);
+            using var page = ocr!.Process(pix, mode);
             var text = (page.GetText() ?? string.Empty).Trim();
-            // Some fonts yield I/l for the narrow digit 1 despite the OCR whitelist.
-            text = text.Replace('I', '1').Replace('i', '1').Replace('l', '1').Replace('|', '1').Replace('O', '0').Replace('o', '0');
+            text = text.Replace('I', '1').Replace('i', '1').Replace('l', '1').Replace('|', '1')
+                .Replace('O', '0').Replace('o', '0');
             var digits = Regex.Replace(text, "[^0-9]", string.Empty);
             if (digits.Length is >= 1 and <= 2 && int.TryParse(digits, out var number) && number is >= 0 and <= 36)
                 reads.Add(new OcrRead(number, page.GetMeanConfidence(), 1));
@@ -288,21 +276,22 @@ public partial class MainWindow : Window
             .OrderByDescending(x => x.Count)
             .ThenByDescending(x => x.Confidence)
             .FirstOrDefault();
-        // Require independent preprocessing variants to agree unless one read is exceptionally clear.
-        if (winner is null || (winner.Count < 2 && winner.Confidence < 0.92f)) return null;
+        // More votes are required because repeated agreement on a bad crop can still be wrong.
+        if (winner is null || (winner.Count < 3 && winner.Confidence < 0.96f)) return null;
         return new OcrRead(winner.Number, (float)winner.Confidence, winner.Count);
     }
 
     private static Bitmap PrepareOcrImage(Bitmap source, int? threshold)
     {
-        const int scale = 6;
-        const int padding = 12;
+        const int scale = 7;
+        const int padding = 18;
         var width = source.Width * scale;
         var height = source.Height * scale;
         using var enlarged = new Bitmap(width, height, PixelFormat.Format24bppRgb);
         using (var graphics = Graphics.FromImage(enlarged))
         {
             graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            graphics.PixelOffsetMode = System.Drawing.Drawing2D.PixelOffsetMode.HighQuality;
             graphics.DrawImage(source, new Rectangle(0, 0, width, height));
         }
 
@@ -313,7 +302,6 @@ public partial class MainWindow : Window
         {
             var pixel = enlarged.GetPixel(x, y);
             var gray = (int)(0.299 * pixel.R + 0.587 * pixel.G + 0.114 * pixel.B);
-            // The game badge uses pale digits on a darker tile; invert to dark ink on white.
             var value = threshold is int cutoff ? (gray >= cutoff ? 0 : 255) : 255 - gray;
             result.SetPixel(x + padding, y + padding, Color.FromArgb(value, value, value));
         }
@@ -344,11 +332,9 @@ public partial class MainWindow : Window
         else { candidateText = valueText; candidateFrames = 1; }
 
         if (captureTimer.IsEnabled)
-            StatusText.Text = $"识别候选：{valueText}（置信度 {confidence:P0}，图像方案一致 {votes}/5，连续采样 {candidateFrames}）";
+            StatusText.Text = $"识别候选：{valueText}（置信度 {confidence:P0}，处理方案一致 {votes}/16，连续采样 {candidateFrames}）";
 
-        // For ambiguous glyphs like 1/7, wait for a second captured frame unless
-        // all preprocessing variants agree at very high confidence.
-        if ((candidateFrames >= 2 || (votes >= 5 && confidence >= 0.95f)) && armed && captureTimer.IsEnabled)
+        if ((candidateFrames >= 2 || (votes >= 8 && confidence >= 0.96f)) && armed && captureTimer.IsEnabled)
         {
             AddSpin(number.Value, "ocr");
             armed = false;
@@ -447,7 +433,7 @@ public partial class MainWindow : Window
         if (worker is not null)
         {
             try { await worker; }
-            catch { /* shutdown cleanup should continue even if a pending OCR frame failed */ }
+            catch { }
         }
 
         ocr?.Dispose();
