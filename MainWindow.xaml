@@ -1,14 +1,14 @@
 <Window x:Class="RouletteTracker.MainWindow"
  xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
  xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
- Title="Roulette Tracker" Height="700" Width="1080" MinHeight="580" MinWidth="850" WindowStartupLocation="CenterScreen"
+ Title="Roulette Tracker" Height="760" Width="1080" MinHeight="620" MinWidth="850" WindowStartupLocation="CenterScreen"
  Loaded="RecommendationWindow_Loaded" Closed="RecommendationWindow_Closed">
  <Grid Margin="12">
   <Grid.ColumnDefinitions><ColumnDefinition Width="430"/><ColumnDefinition Width="*"/></Grid.ColumnDefinitions>
   <Grid.RowDefinitions><RowDefinition Height="Auto"/><RowDefinition Height="*"/><RowDefinition Height="Auto"/></Grid.RowDefinitions>
   <StackPanel Grid.Column="0" Grid.Row="0">
    <TextBlock Text="欧式轮盘追踪器" FontSize="22" FontWeight="Bold"/>
-   <TextBlock Text="自动识别仅用于记录历史结果，不代表可以预测下一转。识别可能出错，请保留纠正能力。" TextWrapping="Wrap" Margin="0,4,0,10" Foreground="DimGray"/>
+   <TextBlock Text="记录历史结果与游戏内统计参考；每一转独立，历史走势不能预测下一转。" TextWrapping="Wrap" Margin="0,4,0,10" Foreground="DimGray"/>
    <WrapPanel>
     <Button x:Name="SelectRegionButton" Content="选择号码区域" Width="112" Margin="0,0,7,8" Click="SelectRegionButton_Click"/>
     <Button x:Name="StartButton" Content="开始自动记录" Width="112" Margin="0,0,7,8" Click="StartButton_Click" IsEnabled="False"/>
@@ -36,12 +36,19 @@
      </Grid>
     </Border>
    </TabItem>
-   <TabItem Header="概率参考">
+   <TabItem Header="走势与参考">
     <ScrollViewer VerticalScrollBarVisibility="Auto">
      <StackPanel Margin="14">
-      <TextBlock Text="历史频率参考（仅统计已记录结果，不是下一转预测）" FontSize="18" FontWeight="Bold" TextWrapping="Wrap"/>
-      <TextBlock x:Name="RecommendationText" Margin="0,12,0,8" FontFamily="Consolas" FontSize="14" TextWrapping="Wrap"/>
-      <TextBlock Text="欧式轮盘每转独立。历史热号、冷热色或短期偏差不会提高下一转概率；单号、三号、四号及外盘的长期赔率仍包含庄家优势。这里按你的记录展示样本频率，并列出理论命中率作比较。" TextWrapping="Wrap" Foreground="DimGray" Margin="0,10,0,0"/>
+      <TextBlock Text="下一转统计参考" FontSize="18" FontWeight="Bold"/>
+      <TextBlock Text="根据历史中相似连段后的结果列出样本倾向；样本不是预测，轮盘每转独立。样本不足时不显示倾向。" TextWrapping="Wrap" Foreground="DimGray" Margin="0,5,0,8"/>
+      <TextBlock x:Name="RecommendationText" FontFamily="Consolas" FontSize="13" TextWrapping="Wrap"/>
+      <Separator Margin="0,14,0,10"/>
+      <TextBlock Text="百家乐式路单（从左到右，最近结果在右；0 单独显示）" FontSize="17" FontWeight="SemiBold"/>
+      <TextBlock x:Name="RoadText" FontFamily="Consolas" FontSize="13" TextWrapping="Wrap" Margin="0,8,0,0"/>
+      <Separator Margin="0,14,0,10"/>
+      <TextBlock Text="历史组合频率（回顾性，不是下轮概率）" FontSize="17" FontWeight="SemiBold"/>
+      <TextBlock x:Name="CombinationText" FontFamily="Consolas" FontSize="13" TextWrapping="Wrap" Margin="0,8,0,0"/>
+      <TextBlock Text="组合定义按每行连续 3 个数字的布局：街注为 1–2–3、4–5–6……；四数角注为相邻两行、相邻两列组成的 2×2 区块（例如 26、27、29、30）。如游戏桌布局不同，请以游戏实际号码格为准。" TextWrapping="Wrap" Foreground="DimGray" Margin="0,12,0,0"/>
      </StackPanel>
     </ScrollViewer>
    </TabItem>
