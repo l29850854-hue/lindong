@@ -38,6 +38,8 @@ public partial class MainWindow : Window
         public int Height { get; set; }
     }
 
+    private sealed record OcrRead(int Number, float Confidence);
+
     public MainWindow()
     {
         InitializeComponent();
@@ -49,8 +51,7 @@ public partial class MainWindow : Window
         db.Open();
         Execute("CREATE TABLE IF NOT EXISTS spins (id INTEGER PRIMARY KEY AUTOINCREMENT, number INTEGER NOT NULL, created_at TEXT NOT NULL)");
 
-        // The result badge can be brief; sample as often as OCR processing permits.
-        captureTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
+        captureTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(100) };
         captureTimer.Tick += CaptureTimer_Tick;
         LoadRegion();
         RefreshStats();
@@ -91,7 +92,7 @@ public partial class MainWindow : Window
             }
             ocr = new TesseractEngine(tessdata, "eng", EngineMode.Default);
             ocr.SetVariable("tessedit_char_whitelist", "0123456789");
-            ocr.DefaultPageSegMode = PageSegMode.SingleWord;
+            ocr.DefaultPageSegMode = PageSegMode.SingleLine;
             StartButton.IsEnabled = region is not null;
             StatusText.Text = region is null ? "OCR 已就绪，请先选择号码区域。" : "OCR 已就绪，可开始自动记录。";
         }
@@ -151,7 +152,7 @@ public partial class MainWindow : Window
         captureTimer.Start();
         StartButton.IsEnabled = false;
         StopButton.IsEnabled = true;
-        StatusText.Text = "自动识别中；高置信度号码会立即记录，其他号码需连续识别两次。";
+        StatusText.Text = "自动识别中；不同图像阈值投票确认，仍可能需要手动纠正。";
     }
 
     private void StopButton_Click(object sender, RoutedEventArgs e)
@@ -183,18 +184,8 @@ public partial class MainWindow : Window
             previewStream.Position = 0;
             PreviewImage.Source = BitmapFrame.Create(previewStream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
 
-            // The selected badge is small and has white digits over a saturated red/black tile.
-            // Enlarge it and create a high-contrast grayscale image before sending it to OCR.
-            using var enhanced = PrepareOcrImage(bitmap);
-            using var ocrStream = new MemoryStream();
-            enhanced.Save(ocrStream, System.Drawing.Imaging.ImageFormat.Png);
-            using var pix = Pix.LoadFromMemory(ocrStream.ToArray());
-            using var page = ocr.Process(pix, PageSegMode.SingleWord);
-            var text = Regex.Replace(page.GetText() ?? string.Empty, "[^0-9]", string.Empty);
-            var confidence = page.GetMeanConfidence();
-            int? number = int.TryParse(text, out var value) && value is >= 0 and <= 36 && confidence >= 0.35f
-                ? value : null;
-            ProcessRecognition(number, confidence);
+            var read = RecognizeWithThresholdVoting(bitmap);
+            ProcessRecognition(read?.Number, read?.Confidence ?? 0f);
         }
         catch (Exception ex)
         {
@@ -203,9 +194,35 @@ public partial class MainWindow : Window
         finally { captureBusy = false; }
     }
 
-    private static Bitmap PrepareOcrImage(Bitmap source)
+    // Run OCR on the same captured frame with grayscale and two binarization thresholds.
+    // A majority vote helps avoid treating highlights and background edges as digits.
+    private OcrRead? RecognizeWithThresholdVoting(Bitmap source)
     {
-        const int scale = 4;
+        var reads = new List<OcrRead>();
+        foreach (var threshold in new int?[] { null, 125, 175 })
+        {
+            using var prepared = PrepareOcrImage(source, threshold);
+            using var stream = new MemoryStream();
+            prepared.Save(stream, System.Drawing.Imaging.ImageFormat.Png);
+            using var pix = Pix.LoadFromMemory(stream.ToArray());
+            using var page = ocr!.Process(pix, PageSegMode.SingleLine);
+            var text = (page.GetText() ?? string.Empty).Trim();
+            if (Regex.IsMatch(text, @"^\d{1,2}$") && int.TryParse(text, out var number) && number is >= 0 and <= 36)
+                reads.Add(new OcrRead(number, page.GetMeanConfidence()));
+        }
+
+        var winner = reads.GroupBy(x => x.Number)
+            .Select(g => new { Number = g.Key, Count = g.Count(), Confidence = g.Average(x => x.Confidence) })
+            .OrderByDescending(x => x.Count)
+            .ThenByDescending(x => x.Confidence)
+            .FirstOrDefault();
+        if (winner is null || (winner.Count < 2 && winner.Confidence < 0.80f)) return null;
+        return new OcrRead(winner.Number, (float)winner.Confidence);
+    }
+
+    private static Bitmap PrepareOcrImage(Bitmap source, int? threshold)
+    {
+        const int scale = 6;
         var enlarged = new Bitmap(source.Width * scale, source.Height * scale, PixelFormat.Format24bppRgb);
         using (var graphics = Graphics.FromImage(enlarged))
         {
@@ -213,14 +230,13 @@ public partial class MainWindow : Window
             graphics.DrawImage(source, new Rectangle(0, 0, enlarged.Width, enlarged.Height));
         }
 
-        // Convert to black digits on a white background; this works better for the game's bright numerals.
         for (var y = 0; y < enlarged.Height; y++)
         for (var x = 0; x < enlarged.Width; x++)
         {
             var pixel = enlarged.GetPixel(x, y);
             var gray = (int)(0.299 * pixel.R + 0.587 * pixel.G + 0.114 * pixel.B);
-            var color = gray >= 165 ? Color.Black : Color.White;
-            enlarged.SetPixel(x, y, color);
+            var intensity = threshold is int cutoff ? (gray >= cutoff ? 255 : 0) : gray;
+            enlarged.SetPixel(x, y, Color.FromArgb(intensity, intensity, intensity));
         }
         return enlarged;
     }
@@ -249,10 +265,8 @@ public partial class MainWindow : Window
         else { candidateText = valueText; candidateFrames = 1; }
 
         if (captureTimer.IsEnabled)
-            StatusText.Text = $"识别候选：{valueText}（置信度 {confidence:P0}，相同帧 {candidateFrames}）";
+            StatusText.Text = $"投票识别候选：{valueText}（置信度 {confidence:P0}，相同帧 {candidateFrames}）";
 
-        // Record immediately for a clear, high-confidence read so a short result badge is not missed.
-        // For a less certain read, wait only for one matching follow-up frame.
         if ((confidence >= 0.70f || candidateFrames >= 2) && armed && captureTimer.IsEnabled)
         {
             AddSpin(number.Value, "ocr");
