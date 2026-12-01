@@ -1,5 +1,4 @@
 using Microsoft.Data.Sqlite;
-using Microsoft.Win32;
 using System.Drawing;
 using System.Drawing.Imaging;
 using System.IO;
@@ -98,7 +97,7 @@ public partial class MainWindow : Window
         catch (Exception ex)
         {
             StatusText.Text = "OCR 初始化失败：" + ex.Message;
-            MessageBox.Show(this, "无法准备本地 OCR。请检查网络后重启应用。\n\n" + ex.Message, "OCR 初始化失败", MessageBoxButton.OK, MessageBoxImage.Error);
+            System.Windows.MessageBox.Show(this, "无法准备本地 OCR。请检查网络后重启应用。\n\n" + ex.Message, "OCR 初始化失败", MessageBoxButton.OK, MessageBoxImage.Error);
         }
     }
 
@@ -176,10 +175,10 @@ public partial class MainWindow : Window
             if (r.Width < 2 || r.Height < 2) return;
             using var bitmap = new Bitmap(r.Width, r.Height, PixelFormat.Format24bppRgb);
             using (var graphics = Graphics.FromImage(bitmap))
-                graphics.CopyFromScreen(r.Location, Point.Empty, r.Size, CopyPixelOperation.SourceCopy);
+                graphics.CopyFromScreen(r.Location, System.Drawing.Point.Empty, r.Size, CopyPixelOperation.SourceCopy);
 
             using var memory = new MemoryStream();
-            bitmap.Save(memory, ImageFormat.Png);
+            bitmap.Save(memory, System.Drawing.Imaging.ImageFormat.Png);
             memory.Position = 0;
             PreviewImage.Source = BitmapFrame.Create(memory, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
             using var pix = Pix.LoadFromMemory(memory.ToArray());
@@ -264,7 +263,7 @@ public partial class MainWindow : Window
 
     private void ExportButton_Click(object sender, RoutedEventArgs e)
     {
-        var dialog = new SaveFileDialog { Filter = "CSV 文件 (*.csv)|*.csv", FileName = "roulette.csv" };
+        var dialog = new Microsoft.Win32.SaveFileDialog { Filter = "CSV 文件 (*.csv)|*.csv", FileName = "roulette.csv" };
         if (dialog.ShowDialog() != true) return;
         var rows = new List<string> { "spin,number,color,odd_even,small_big,dozen,column,created_at" };
         using (var command = db.CreateCommand())
