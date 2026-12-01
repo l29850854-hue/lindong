@@ -49,7 +49,8 @@ public partial class MainWindow : Window
         db.Open();
         Execute("CREATE TABLE IF NOT EXISTS spins (id INTEGER PRIMARY KEY AUTOINCREMENT, number INTEGER NOT NULL, created_at TEXT NOT NULL)");
 
-        captureTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(300) };
+        // The result badge can be brief; sample as often as OCR processing permits.
+        captureTimer = new DispatcherTimer { Interval = TimeSpan.FromMilliseconds(80) };
         captureTimer.Tick += CaptureTimer_Tick;
         LoadRegion();
         RefreshStats();
@@ -150,7 +151,7 @@ public partial class MainWindow : Window
         captureTimer.Start();
         StartButton.IsEnabled = false;
         StopButton.IsEnabled = true;
-        StatusText.Text = "自动识别中；号码连续稳定后会自动记录，无需确认。";
+        StatusText.Text = "自动识别中；高置信度号码会立即记录，其他号码需连续识别两次。";
     }
 
     private void StopButton_Click(object sender, RoutedEventArgs e)
@@ -177,16 +178,23 @@ public partial class MainWindow : Window
             using (var graphics = Graphics.FromImage(bitmap))
                 graphics.CopyFromScreen(r.Location, System.Drawing.Point.Empty, r.Size, CopyPixelOperation.SourceCopy);
 
-            using var memory = new MemoryStream();
-            bitmap.Save(memory, System.Drawing.Imaging.ImageFormat.Png);
-            memory.Position = 0;
-            PreviewImage.Source = BitmapFrame.Create(memory, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
-            using var pix = Pix.LoadFromMemory(memory.ToArray());
+            using var previewStream = new MemoryStream();
+            bitmap.Save(previewStream, System.Drawing.Imaging.ImageFormat.Png);
+            previewStream.Position = 0;
+            PreviewImage.Source = BitmapFrame.Create(previewStream, BitmapCreateOptions.None, BitmapCacheOption.OnLoad);
+
+            // The selected badge is small and has white digits over a saturated red/black tile.
+            // Enlarge it and create a high-contrast grayscale image before sending it to OCR.
+            using var enhanced = PrepareOcrImage(bitmap);
+            using var ocrStream = new MemoryStream();
+            enhanced.Save(ocrStream, System.Drawing.Imaging.ImageFormat.Png);
+            using var pix = Pix.LoadFromMemory(ocrStream.ToArray());
             using var page = ocr.Process(pix, PageSegMode.SingleWord);
             var text = Regex.Replace(page.GetText() ?? string.Empty, "[^0-9]", string.Empty);
-            int? number = int.TryParse(text, out var value) && value is >= 0 and <= 36 && page.GetMeanConfidence() >= 0.45f
+            var confidence = page.GetMeanConfidence();
+            int? number = int.TryParse(text, out var value) && value is >= 0 and <= 36 && confidence >= 0.35f
                 ? value : null;
-            ProcessRecognition(number);
+            ProcessRecognition(number, confidence);
         }
         catch (Exception ex)
         {
@@ -195,7 +203,29 @@ public partial class MainWindow : Window
         finally { captureBusy = false; }
     }
 
-    private void ProcessRecognition(int? number)
+    private static Bitmap PrepareOcrImage(Bitmap source)
+    {
+        const int scale = 4;
+        var enlarged = new Bitmap(source.Width * scale, source.Height * scale, PixelFormat.Format24bppRgb);
+        using (var graphics = Graphics.FromImage(enlarged))
+        {
+            graphics.InterpolationMode = System.Drawing.Drawing2D.InterpolationMode.HighQualityBicubic;
+            graphics.DrawImage(source, new Rectangle(0, 0, enlarged.Width, enlarged.Height));
+        }
+
+        // Convert to black digits on a white background; this works better for the game's bright numerals.
+        for (var y = 0; y < enlarged.Height; y++)
+        for (var x = 0; x < enlarged.Width; x++)
+        {
+            var pixel = enlarged.GetPixel(x, y);
+            var gray = (int)(0.299 * pixel.R + 0.587 * pixel.G + 0.114 * pixel.B);
+            var color = gray >= 165 ? Color.Black : Color.White;
+            enlarged.SetPixel(x, y, color);
+        }
+        return enlarged;
+    }
+
+    private void ProcessRecognition(int? number, float confidence)
     {
         if (number is null)
         {
@@ -204,7 +234,7 @@ public partial class MainWindow : Window
             if (captureTimer.IsEnabled)
             {
                 if (noNumberSince == DateTime.MinValue) noNumberSince = DateTime.UtcNow;
-                if (!armed && DateTime.UtcNow - noNumberSince >= TimeSpan.FromSeconds(1.5))
+                if (!armed && DateTime.UtcNow - noNumberSince >= TimeSpan.FromSeconds(0.8))
                 {
                     armed = true;
                     StatusText.Text = "检测到结果提示消失，已准备记录下一转。";
@@ -219,8 +249,11 @@ public partial class MainWindow : Window
         else { candidateText = valueText; candidateFrames = 1; }
 
         if (captureTimer.IsEnabled)
-            StatusText.Text = $"识别候选：{valueText}（稳定帧 {candidateFrames}/8）";
-        if (candidateFrames >= 8 && armed && captureTimer.IsEnabled)
+            StatusText.Text = $"识别候选：{valueText}（置信度 {confidence:P0}，相同帧 {candidateFrames}）";
+
+        // Record immediately for a clear, high-confidence read so a short result badge is not missed.
+        // For a less certain read, wait only for one matching follow-up frame.
+        if ((confidence >= 0.70f || candidateFrames >= 2) && armed && captureTimer.IsEnabled)
         {
             AddSpin(number.Value, "ocr");
             armed = false;
